@@ -5,3 +5,8 @@ pandas
 python-dotenv
 openpyxl
 python-multipart
+posthog>=8,<9
+pydantic-settings
+opentelemetry-api
+opentelemetry-sdk
+opentelemetry-exporter-otlp

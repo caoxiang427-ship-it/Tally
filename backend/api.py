@@ -1,17 +1,138 @@
-import pandas as pd
+import atexit
 import json
+import logging
+import os
 import re
-from fastapi.responses import StreamingResponse
+import uuid
 from collections import Counter
-from fastapi import FastAPI, UploadFile, File
-from fastapi.middleware.cors import CORSMiddleware
-from pipeline import discover_themes, classify_comment, client, MODEL
-from concurrent.futures import ThreadPoolExecutor
-from typing import List
+from contextlib import asynccontextmanager
+from functools import lru_cache
 from math import sqrt
+from pathlib import Path
+from typing import List, Optional
+
+import pandas as pd
+from fastapi import FastAPI, File, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
+from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
+from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
+from posthog import Posthog
+from posthog.ai.openai import OpenAI as PostHogOpenAI
+from posthog.integrations.asgi import PosthogASGIMiddleware
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
 from pipeline import discover_themes, discover_secondary_themes, classify_comment, client, MODEL
 
-app = FastAPI()
+logger = logging.getLogger(__name__)
+
+
+class Settings(BaseSettings):
+    """Application settings loaded from the backend environment file."""
+
+    model_config = SettingsConfigDict(
+        env_file=Path(__file__).with_name(".env"),
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    posthog_project_token: Optional[str] = None
+    posthog_host: Optional[str] = None
+    environment: str = "development"
+
+
+@lru_cache
+def get_settings() -> Settings:
+    """Return cached application settings for dependency-friendly access."""
+    return Settings()
+
+
+settings = get_settings()
+_posthog_token = (settings.posthog_project_token or "").strip()
+_posthog_host = (settings.posthog_host or "").strip()
+posthog_client: Optional[Posthog]
+posthog_log_provider: Optional[LoggerProvider] = None
+posthog_logs_logger = logging.getLogger("tally.posthog.logs")
+posthog_logs_logger.propagate = False
+
+if _posthog_token and _posthog_host:
+    posthog_client = Posthog(
+        _posthog_token,
+        host=_posthog_host,
+        enable_exception_autocapture=True,
+        privacy_mode=False,
+    )
+    atexit.register(posthog_client.shutdown)
+
+    # Export only the purpose-written logs below, leaving existing application loggers untouched.
+    posthog_log_provider = LoggerProvider()
+    posthog_log_provider.add_log_record_processor(
+        BatchLogRecordProcessor(
+            OTLPLogExporter(
+                endpoint=f"{_posthog_host.rstrip('/')}/i/v1/logs",
+                headers={"Authorization": f"Bearer {_posthog_token}"},
+            )
+        )
+    )
+    posthog_log_handler = LoggingHandler(logger_provider=posthog_log_provider)
+    posthog_logs_logger.addHandler(posthog_log_handler)
+    posthog_logs_logger.setLevel(logging.INFO)
+else:
+    posthog_client = None
+    if settings.environment.lower() != "production":
+        missing_variable = (
+            "POSTHOG_PROJECT_TOKEN" if not _posthog_token else "POSTHOG_HOST"
+        )
+        logger.warning(
+            "%s variable required by PostHog is missing or un-configured, this causes "
+            "events to be silently missed. This error stops appearing once %s is configured",
+            missing_variable,
+            missing_variable,
+        )
+
+
+if posthog_client is not None:
+    ai_client = PostHogOpenAI(
+        api_key=os.getenv("OPENAI_API_KEY"),
+        posthog_client=posthog_client,
+    )
+else:
+    ai_client = client
+
+
+def ai_request_context():
+    """Return the shared AI session and one trace ID for a production request."""
+    if posthog_client is None:
+        return {"llm_client": ai_client}
+    return {
+        "llm_client": ai_client,
+        "posthog_trace_id": str(uuid.uuid4()),
+    }
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Flush PostHog events during application shutdown."""
+    yield
+    if posthog_client is not None:
+        try:
+            posthog_client.flush()
+        except Exception:
+            logger.warning("PostHog event flush failed during shutdown", exc_info=True)
+    if posthog_log_provider is not None:
+        try:
+            posthog_log_provider.force_flush(timeout_millis=5000)
+            posthog_log_provider.shutdown()
+        except Exception:
+            logger.warning("PostHog log flush failed during shutdown", exc_info=True)
+
+
+app = FastAPI(lifespan=lifespan)
+app.state.posthog = posthog_client
+
+if posthog_client is not None:
+    app.add_middleware(PosthogASGIMiddleware, client=posthog_client)
 
 app.add_middleware(
     CORSMiddleware,
@@ -84,7 +205,7 @@ def detect_column_roles(df):
                       "avg_len": round(avg_len, 1), "nunique": int(nunique)})
     return roles
 
-def ai_disambiguate(df, col):
+def ai_disambiguate(df, col, llm_client=client, posthog_trace_id=None):
     """AI tie-break for one ambiguous column: category label or free text?"""
     sample = df[col].dropna().astype(str).head(8).tolist()
     prompt = (
@@ -93,8 +214,17 @@ def ai_disambiguate(df, col):
         "or open-ended FREE TEXT feedback? Answer with one word: category or text."
     )
     try:
-        resp = client.chat.completions.create(
-            model=MODEL, messages=[{"role": "user", "content": prompt}], temperature=0)
+        completion_kwargs = {
+            "model": MODEL,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0,
+        }
+        if posthog_trace_id is not None:
+            completion_kwargs.update(
+                posthog_trace_id=posthog_trace_id,
+                posthog_properties={"$ai_session_id": f"process-{os.getpid()}"},
+            )
+        resp = llm_client.chat.completions.create(**completion_kwargs)
         ans = resp.choices[0].message.content.strip().lower()
         return "categorical" if "categor" in ans else "text"
     except Exception:
@@ -218,11 +348,12 @@ async def detect_columns(file: UploadFile = File(...)):
     if df is None or len(df) == 0:
         return {"error": "Could not read this file."}
 
+    ai_context = ai_request_context()
     roles = detect_column_roles(df)
     # AI tie-break only for ambiguous ones
     for r in roles:
         if r["role"] == "ambiguous":
-            r["role"] = ai_disambiguate(df, r["name"])
+            r["role"] = ai_disambiguate(df, r["name"], **ai_context)
             r["reason"] = "classified by AI (was ambiguous)"
 
     text_cols = [r["name"] for r in roles if r["role"] == "text"]
@@ -239,6 +370,18 @@ async def detect_columns(file: UploadFile = File(...)):
                 longest = role
 
         default_text = longest["name"]
+
+    column_detection_log = {
+        "event": "columns_detected",
+        "column_count": len(roles),
+        "text_column_count": len(text_cols),
+        "segment_column_count": len(seg_cols),
+        "parsed_cleanly": clean,
+    }
+    if posthog_client:
+        posthog_client.capture("columns_detected", properties=column_detection_log)
+    if posthog_log_provider is not None:
+        posthog_logs_logger.info("columns detected", extra=column_detection_log)
 
     return {
         "roles": roles,
@@ -275,11 +418,16 @@ async def analyze(file: UploadFile = File(...), column: str = None, context: str
         return {"error": "No comments found. The file appears to be empty or has no text in the detected column."}
 
     # --- Pass 1: main themes ---
+    ai_context = ai_request_context()
     n_main = max(4, min(8, len(comments) // 12))
-    main_themes = discover_themes(comments, n_themes=n_main, context=context)
+    main_themes = discover_themes(
+        comments, n_themes=n_main, context=context, **ai_context
+    )
 
     with ThreadPoolExecutor(max_workers=10) as pool:
-        results = list(pool.map(lambda c: classify_comment(c, main_themes), comments))
+        results = list(
+            pool.map(lambda c: classify_comment(c, main_themes, **ai_context), comments)
+        )
 
     # Re-cluster ALL usable Other rows (fit is unreliable for the Other bucket; trust the
     # model's own "usable" judgment instead of a fit threshold).
@@ -288,7 +436,9 @@ async def analyze(file: UploadFile = File(...), column: str = None, context: str
     unmatched = [comments[i] for i in unmatched_idx]
 
     n_extra = min(3, len(set(unmatched)) // 5)
-    secondary_themes = discover_secondary_themes(unmatched, main_themes, n_extra=n_extra, context=context)
+    secondary_themes = discover_secondary_themes(
+        unmatched, main_themes, n_extra=n_extra, context=context, **ai_context
+    )
     
     GENERAL_THEME = "General sentiment"
     all_themes = main_themes + secondary_themes
@@ -297,7 +447,9 @@ async def analyze(file: UploadFile = File(...), column: str = None, context: str
 
     if secondary_themes and unmatched_idx:
         with ThreadPoolExecutor(max_workers=10) as pool:
-            reclassed = list(pool.map(lambda c: classify_comment(c, all_themes), unmatched))
+            reclassed = list(
+                pool.map(lambda c: classify_comment(c, all_themes, **ai_context), unmatched)
+            )
         for j, i in enumerate(unmatched_idx):
             r = reclassed[j]
             if r.get("primary_theme") != "Other":   # only overwrite if it now fits a real theme
@@ -358,6 +510,22 @@ async def analyze(file: UploadFile = File(...), column: str = None, context: str
             return [clean_nan(x) for x in obj]
         return obj
 
+    analysis_log = {
+        "event": "analysis_completed",
+        "comment_count": len(out),
+        "theme_count": len(all_themes),
+        "secondary_theme_count": len(secondary_themes),
+        "segment_column_count": len(segmentable),
+        "review_count": review_count,
+        "exclude_count": exclude_count,
+        "parsed_cleanly": parsed_cleanly,
+        "has_context": bool(context),
+    }
+    if posthog_client:
+        posthog_client.capture("analysis_completed", properties=analysis_log)
+    if posthog_log_provider is not None:
+        posthog_logs_logger.info("analysis completed", extra=analysis_log)
+
     return clean_nan({
         "total": len(out),
         "context": context or "",
@@ -395,10 +563,12 @@ async def analyze_stream(file: UploadFile = File(...), column: str = None):
     if len(comments) == 0:
         return {"error": "No comments found. The file appears to be empty or has no text in the detected column."}
 
+    ai_context = ai_request_context()
+
     def event_stream():
         # 1. Discover themes (once)
         n = max(2, min(6, len(comments) // 3))  # scale theme count to data size
-        themes = discover_themes(comments, n_themes=n)
+        themes = discover_themes(comments, n_themes=n, **ai_context)
 
         yield sse({"type": "themes", "themes": themes,
                    "total": len(comments), "text_column": text_col,
@@ -407,7 +577,7 @@ async def analyze_stream(file: UploadFile = File(...), column: str = None):
         # 2. Classify each comment & stream progress updates
         results = []
         for i, c in enumerate(comments):
-            r = classify_comment(c, themes)
+            r = classify_comment(c, themes, **ai_context)
             conf = r.get("confidence", 0.5)
             fit = r.get("fit", 0.5)
             # FIX: classify_comment returns "primary_theme", not "theme"
@@ -431,6 +601,22 @@ async def analyze_stream(file: UploadFile = File(...), column: str = None):
             theme_counts[r["theme"]] = theme_counts.get(r["theme"], 0) + 1
         sentiment_counts = dict(Counter(r["sentiment"] for r in results))
         review_count = sum(1 for r in results if r["needs_review"])
+
+        streaming_analysis_log = {
+            "event": "streaming_analysis_completed",
+            "comment_count": len(results),
+            "theme_count": len(themes),
+            "review_count": review_count,
+            "parsed_cleanly": parsed_cleanly,
+        }
+        if posthog_client:
+            posthog_client.capture(
+                "streaming_analysis_completed", properties=streaming_analysis_log
+            )
+        if posthog_log_provider is not None:
+            posthog_logs_logger.info(
+                "streaming analysis completed", extra=streaming_analysis_log
+            )
 
         yield sse({"type": "done",
                    "total": len(results),
@@ -478,12 +664,13 @@ async def analyze_trend(files: List[UploadFile] = File(...)):
     pooled = []
     for p in periods:
         pooled.extend(p["comments"][:per_file])
+    ai_context = ai_request_context()
     n = max(3, min(6, len(pooled) // 3))
-    themes = discover_themes(pooled, n_themes=n)
+    themes = discover_themes(pooled, n_themes=n, **ai_context)
 
     # 3. Classify every period against that same fixed list
     def classify_one(c):
-        r = classify_comment(c, themes)
+        r = classify_comment(c, themes, **ai_context)
         return {
             "theme": r.get("primary_theme", r.get("theme", "Other")),
             "sentiment": r["sentiment"],
@@ -545,6 +732,19 @@ async def analyze_trend(files: List[UploadFile] = File(...)):
         }
 
     n_tested = len(all_themes)
+
+    trend_analysis_log = {
+        "event": "trend_analysis_completed",
+        "period_count": len(out_periods),
+        "comment_count": sum(period["total"] for period in out_periods),
+        "theme_count": len(themes),
+        "tested_theme_count": n_tested,
+        "has_other_theme": has_other,
+    }
+    if posthog_client:
+        posthog_client.capture("trend_analysis_completed", properties=trend_analysis_log)
+    if posthog_log_provider is not None:
+        posthog_logs_logger.info("trend analysis completed", extra=trend_analysis_log)
 
     return {
         "themes": themes,

@@ -10,7 +10,18 @@ client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
 # One place to swap models later.
 MODEL = "gpt-5.4-mini"
 
-def _discover_once(comments, n_themes=6, context=None):
+
+def _chat_completion(llm_client, posthog_trace_id=None, **kwargs):
+    """Call an injected client, adding AI Observability context only for the app."""
+    if posthog_trace_id is not None:
+        kwargs.update(
+            posthog_trace_id=posthog_trace_id,
+            posthog_properties={"$ai_session_id": f"process-{os.getpid()}"},
+        )
+    return llm_client.chat.completions.create(**kwargs)
+
+
+def _discover_once(comments, n_themes=6, context=None, llm_client=client, posthog_trace_id=None):
     """One discovery pass over one sample"""
     sample = "\n".join(f"- {c}" for c in comments)
     context_line = (
@@ -35,7 +46,9 @@ def _discover_once(comments, n_themes=6, context=None):
         "Return ONLY a JSON array of short theme names (2-4 words each), "
         "no explanation. Example: [\"Delivery speed\", \"Pricing\"]"
     )
-    resp = client.chat.completions.create(
+    resp = _chat_completion(
+        llm_client,
+        posthog_trace_id,
         model=MODEL,
         messages=[{"role": "user", "content": prompt}],
         temperature=0,
@@ -44,7 +57,16 @@ def _discover_once(comments, n_themes=6, context=None):
     text = text.replace("```json", "").replace("```", "").strip()
     return json.loads(text)
 
-def discover_themes(comments, n_themes=6, context=None, n_samples=3, sample_size=150, seed=42):
+def discover_themes(
+    comments,
+    n_themes=6,
+    context=None,
+    n_samples=3,
+    sample_size=150,
+    seed=42,
+    llm_client=client,
+    posthog_trace_id=None,
+):
     """Pass 1: discover themes from several random samples, then merge.
 
     Themes that recur across independent samples are more likely to represent
@@ -55,13 +77,27 @@ def discover_themes(comments, n_themes=6, context=None, n_samples=3, sample_size
 
     # If there are not many comments, one pass over everything is enough
     if len(comments) <= sample_size:
-        return _discover_once(comments, n_themes, context)
+        return _discover_once(
+            comments,
+            n_themes,
+            context,
+            llm_client=llm_client,
+            posthog_trace_id=posthog_trace_id,
+        )
 
     # Run theme discovery on n_samples independently sampled subsets
     all_lists = []
     for _ in range(n_samples):
         subset = rng.sample(comments, sample_size)
-        all_lists.append(_discover_once(subset, n_themes, context))
+        all_lists.append(
+            _discover_once(
+                subset,
+                n_themes,
+                context,
+                llm_client=llm_client,
+                posthog_trace_id=posthog_trace_id,
+            )
+        )
 
     # Merge: ask the model to consolidate the lists into one
     shown = "\n".join(
@@ -77,7 +113,9 @@ def discover_themes(comments, n_themes=6, context=None, n_samples=3, sample_size
         "Prefer themes that appear in more than one list. "
         "Return ONLY a JSON array of theme names, no explanation. "
     )
-    resp = client.chat.completions.create(
+    resp = _chat_completion(
+        llm_client,
+        posthog_trace_id,
         model=MODEL,
         messages=[{"role": "user", "content": prompt}],
         temperature=0,  # make it as consistent as possible
@@ -86,7 +124,14 @@ def discover_themes(comments, n_themes=6, context=None, n_samples=3, sample_size
     text = text.replace("```json", "").replace("```", "").strip()
     return json.loads(text)
 
-def discover_secondary_themes(comments, existing_themes, n_extra=3, context=None):
+def discover_secondary_themes(
+    comments,
+    existing_themes,
+    n_extra=3,
+    context=None,
+    llm_client=client,
+    posthog_trace_id=None,
+):
     """Second-pass discovery over comments that didn't fit the main themes.
     Clusters them as a GROUP, so related comments share one broad theme
     (prevents 'App crash' / 'App stability' / 'app usability' fragmentation)."""
@@ -109,8 +154,13 @@ def discover_secondary_themes(comments, existing_themes, n_extra=3, context=None
     )
 
     try:
-        resp = client.chat.completions.create(
-            model=MODEL, messages=[{"role": "user", "content": prompt}], temperature=0)
+        resp = _chat_completion(
+            llm_client,
+            posthog_trace_id,
+            model=MODEL,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0,
+        )
         text = resp.choices[0].message.content.strip().replace("```json", "").replace("```", "").strip()
         out = json.loads(text)
     except Exception:
@@ -125,7 +175,7 @@ def discover_secondary_themes(comments, existing_themes, n_extra=3, context=None
 
     return result[:n_extra]
 
-def classify_comment(comment, themes):
+def classify_comment(comment, themes, llm_client=client, posthog_trace_id=None):
     """Pass 2: assign a primary theme (+ optional secondary themes), sentiment, confidence, fit."""
     theme_list = ", ".join(f'"{t}"' for t in themes)
     prompt = (
@@ -170,7 +220,9 @@ def classify_comment(comment, themes):
     }
 
     try:
-        resp = client.chat.completions.create(
+        resp = _chat_completion(
+            llm_client,
+            posthog_trace_id,
             model=MODEL,
             messages=[{"role": "user", "content": prompt}],
             temperature=0,
